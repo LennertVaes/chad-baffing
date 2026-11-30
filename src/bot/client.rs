@@ -148,6 +148,15 @@ fn next_container_id(window_id: u8) -> u8 {
 /// Brief delay after closing a stale window so Hypixel processes the
 /// container-close packet before the next command is sent.
 const WINDOW_CLOSE_DELAY_MS: u64 = 150;
+/// The same wait, but for an AH buy (`buy_window_close_delay_ms`). Defaults to
+/// [`WINDOW_CLOSE_DELAY_MS`]; set from `main` with the config value.
+static BUY_WINDOW_CLOSE_DELAY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(WINDOW_CLOSE_DELAY_MS);
+
+/// Set the close-then-/viewauction wait used when a buy finds a window open.
+pub fn set_buy_window_close_delay_ms(ms: u64) {
+    BUY_WINDOW_CLOSE_DELAY_MS.store(ms, Ordering::Relaxed);
+}
 const MAX_CLAIM_SOLD_UUID_QUEUE: usize = 64;
 /// Delay before retrying the auction flow after closing a window to remove a
 /// stuck item from the auction slot.  Gives Hypixel time to process the
@@ -272,6 +281,58 @@ const MIN_FREE_SLOTS_FOR_BUY: u8 = 2;
 /// at or below this value, the bot stops claiming purchased items (bids) to
 /// keep space available for selling.
 const NEAR_FULL_SLOT_THRESHOLD: u8 = 4;
+/// When the bazaar order-limit flag was last set ("You reached your maximum of
+/// XY Bazaar orders!"). Used by [`clear_bazaar_limit_unconfirmed`].
+static BAZAAR_LIMIT_SET_AT: Lazy<parking_lot::Mutex<Option<std::time::Instant>>> =
+    Lazy::new(|| parking_lot::Mutex::new(None));
+
+/// How long the order-limit flag survives "just in case" clears that did not
+/// actually free an order slot.
+const BAZAAR_LIMIT_MIN_HOLD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Hypixel said we are at the bazaar order limit.
+fn mark_bazaar_limit(flag: &AtomicBool) {
+    flag.store(true, Ordering::Relaxed);
+    *BAZAAR_LIMIT_SET_AT.lock() = Some(std::time::Instant::now());
+}
+
+/// An order slot really freed up (an order was claimed, collected or cancelled):
+/// clear the limit flag at once.
+fn clear_bazaar_limit_confirmed(flag: &AtomicBool) {
+    flag.store(false, Ordering::Relaxed);
+    *BAZAAR_LIMIT_SET_AT.lock() = None;
+}
+
+/// A safety-net clear that freed no slot (ManageOrders found nothing to do, hit
+/// its deadline, was aborted for AH flips, the GUI watchdog fired, ...).
+///
+/// These used to clear the flag immediately. ManageOrders runs every minute and
+/// is aborted around every AH flip window, so the flag rarely lived a minute:
+/// the next buy order went through the whole /bz flow just to be rejected again
+/// (1,717 "Order rejected (at limit)" in 6 days of one bot's logs). Now the flag
+/// is only dropped this way once it is older than [`BAZAAR_LIMIT_MIN_HOLD`], so
+/// a stale flag still can't block buy orders forever.
+fn clear_bazaar_limit_unconfirmed(flag: &AtomicBool, why: &str) {
+    if !flag.load(Ordering::Relaxed) {
+        return;
+    }
+    let set_at = *BAZAAR_LIMIT_SET_AT.lock();
+    let held_long_enough = set_at.is_none_or(|t| t.elapsed() >= BAZAAR_LIMIT_MIN_HOLD);
+    if held_long_enough {
+        info!(
+            "[Bazaar] Clearing order-limit flag ({}) — set over {} min ago",
+            why,
+            BAZAAR_LIMIT_MIN_HOLD.as_secs() / 60
+        );
+        clear_bazaar_limit_confirmed(flag);
+    } else {
+        debug!(
+            "[Bazaar] Keeping order-limit flag ({}): no order slot was freed",
+            why
+        );
+    }
+}
+
 /// Hypixel sends this as soon as the SkyBlock profile is active. Matching it
 /// starts the cookie/startup workflow without waiting for the generic timeout.
 static SKYBLOCK_PROFILE_STATUS_RE: Lazy<regex::Regex> = Lazy::new(|| {
@@ -1206,7 +1267,7 @@ impl BotClient {
     /// failsafe to unstick accounts whose limit flag became stale (e.g.
     /// the collection chat message was missed).
     pub fn clear_bazaar_at_limit(&self) {
-        self.bazaar_at_limit.store(false, Ordering::Relaxed);
+        clear_bazaar_limit_unconfirmed(&self.bazaar_at_limit, "idle-inventory failsafe");
     }
 
     /// Returns true if the auction house limit has been hit and not yet cleared.
@@ -2572,15 +2633,16 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 && clean_message.contains("Bazaar orders")
             {
                 warn!("[Bazaar] Order limit reached — pausing bazaar flips until a slot frees up");
-                state.bazaar_at_limit.store(true, Ordering::Relaxed);
+                mark_bazaar_limit(&state.bazaar_at_limit);
             } else if clean_message.contains("[Bazaar]")
                 && (clean_message.contains("coins from selling")
-                    || clean_message.contains("coins from buying"))
+                    || clean_message.contains("coins from buying")
+                    || (clean_message.contains("Cancelled!") && clean_message.contains("Refunded")))
             {
-                // An order was collected — a slot is now free
+                // An order was collected or cancelled — a slot is now free
                 if state.bazaar_at_limit.load(Ordering::Relaxed) {
-                    info!("[Bazaar] Order collected, clearing order-limit flag");
-                    state.bazaar_at_limit.store(false, Ordering::Relaxed);
+                    info!("[Bazaar] Order collected/cancelled, clearing order-limit flag");
+                    clear_bazaar_limit_confirmed(&state.bazaar_at_limit);
                 }
             }
 
@@ -2886,7 +2948,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                                 // bazaar order-limit flag blocking new flips.
                                 if cur_state == BotState::ManagingOrders {
                                     *wdog_deadline.write() = None;
-                                    wdog_bz_limit.store(false, Ordering::Relaxed);
+                                    clear_bazaar_limit_unconfirmed(&wdog_bz_limit, "GUI watchdog");
                                 }
                                 *wdog_state.write() = BotState::Idle;
                                 wdog_spam.store(false, Ordering::Relaxed);
@@ -3369,7 +3431,16 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             command.command_type.display_name()
         );
         send_raw_close(bot, open_wid, &state.handlers);
-        tokio::time::sleep(tokio::time::Duration::from_millis(WINDOW_CLOSE_DELAY_MS)).await;
+        // A buy that lands while another flow's window is still open pays this
+        // wait before /viewauction (29 buys in 6 days of one bot's logs). It is
+        // configurable for buys only so it can be shortened and measured.
+        let close_delay_ms = if matches!(command.command_type, CommandType::PurchaseAuction { .. })
+        {
+            BUY_WINDOW_CLOSE_DELAY_MS.load(Ordering::Relaxed)
+        } else {
+            WINDOW_CLOSE_DELAY_MS
+        };
+        tokio::time::sleep(tokio::time::Duration::from_millis(close_delay_ms)).await;
     }
 
     match &command.command_type {
@@ -5860,7 +5931,10 @@ async fn handle_window_interaction(
                         info!("[ManageOrders] No actionable orders, closing window");
                         send_raw_close(bot, window_id, &state.handlers);
                         *state.manage_orders_deadline.write() = None;
-                        state.bazaar_at_limit.store(false, Ordering::Relaxed);
+                        clear_bazaar_limit_unconfirmed(
+                            &state.bazaar_at_limit,
+                            "ManageOrders: nothing to do",
+                        );
                         *state.bot_state.write() = BotState::Idle;
                     }
                     Some((
@@ -5973,7 +6047,7 @@ async fn handle_window_interaction(
                             persistent_processed
                                 .write()
                                 .insert(normalize_bazaar_order_text(&order_name));
-                            state.bazaar_at_limit.store(false, Ordering::Relaxed);
+                            clear_bazaar_limit_confirmed(&state.bazaar_at_limit);
                         }
                         // else: "Order options" opened — Branch C handler takes over.
                         // It will handle collect/cancel/skip and then go Idle.
@@ -6085,7 +6159,10 @@ async fn handle_window_interaction(
                             send_raw_close(bot, window_id, &state.handlers);
                         }
                         *state.manage_orders_deadline.write() = None;
-                        state.bazaar_at_limit.store(false, Ordering::Relaxed);
+                        clear_bazaar_limit_unconfirmed(
+                            &state.bazaar_at_limit,
+                            "ManageOrders: cancel gave up",
+                        );
                         *state.bot_state.write() = BotState::Idle;
                     } else if (!cancel_open && !cancel_due_to_age) || too_young_to_cancel {
                         // Collect-only mode (or order too young to cancel).
@@ -6457,7 +6534,10 @@ async fn handle_window_interaction(
                             send_raw_close(bot, window_id, &state.handlers);
                         }
                         *state.manage_orders_deadline.write() = None;
-                        state.bazaar_at_limit.store(false, Ordering::Relaxed);
+                        clear_bazaar_limit_unconfirmed(
+                            &state.bazaar_at_limit,
+                            "ManageOrders: order handled",
+                        );
                         *state.bot_state.write() = BotState::Idle;
 
                         // Re-queue so remaining orders are processed promptly.
@@ -8868,7 +8948,7 @@ fn check_manage_orders_deadline(bot: &Client, state: &BotClientState, window_id:
             send_raw_close(bot, window_id, &state.handlers);
             *state.manage_orders_deadline.write() = None;
             // Clear the order-limit flag so new flips aren't blocked after timeout.
-            state.bazaar_at_limit.store(false, Ordering::Relaxed);
+            clear_bazaar_limit_unconfirmed(&state.bazaar_at_limit, "ManageOrders: deadline");
             *state.bot_state.write() = BotState::Idle;
             return true;
         }
@@ -8879,7 +8959,10 @@ fn check_manage_orders_deadline(bot: &Client, state: &BotClientState, window_id:
         info!("[ManageOrders] AH flips incoming — aborting ManageOrders to free queue");
         send_raw_close(bot, window_id, &state.handlers);
         *state.manage_orders_deadline.write() = None;
-        state.bazaar_at_limit.store(false, Ordering::Relaxed);
+        clear_bazaar_limit_unconfirmed(
+            &state.bazaar_at_limit,
+            "ManageOrders: aborted for AH flips",
+        );
         *state.bot_state.write() = BotState::Idle;
         return true;
     }
@@ -9331,6 +9414,32 @@ mod duplicate_sell_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bazaar_limit_survives_unconfirmed_clears_until_hold_expires() {
+        use super::{
+            clear_bazaar_limit_confirmed, clear_bazaar_limit_unconfirmed, mark_bazaar_limit,
+            BAZAAR_LIMIT_MIN_HOLD, BAZAAR_LIMIT_SET_AT,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(false);
+        mark_bazaar_limit(&flag);
+        clear_bazaar_limit_unconfirmed(&flag, "test");
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "fresh limit must survive a no-op clear"
+        );
+
+        // Pretend the limit was set long ago: a stale flag must still clear.
+        *BAZAAR_LIMIT_SET_AT.lock() = std::time::Instant::now()
+            .checked_sub(BAZAAR_LIMIT_MIN_HOLD + std::time::Duration::from_secs(1));
+        clear_bazaar_limit_unconfirmed(&flag, "test");
+        assert!(!flag.load(Ordering::Relaxed), "stale limit must clear");
+
+        mark_bazaar_limit(&flag);
+        clear_bazaar_limit_confirmed(&flag);
+        assert!(!flag.load(Ordering::Relaxed), "a freed slot clears at once");
+    }
 
     #[test]
     fn config_watchdog_restarts_only_a_phase_stuck_past_the_limit() {

@@ -685,6 +685,7 @@ async fn main() -> Result<()> {
         }
     );
     frikadellen_baf::bot::set_remove_drill_parts(config.remove_drill_parts);
+    frikadellen_baf::bot::set_buy_window_close_delay_ms(config.buy_window_close_delay_ms);
     match &config.visitfriend {
         Some(friend) if !friend.trim().is_empty() => {
             info!("Visit Friend: flipping on {}'s island", friend.trim())
