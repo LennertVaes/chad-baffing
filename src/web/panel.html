@@ -2097,6 +2097,8 @@ const CONFIG_SCHEMA = [
       help:'How long the bot lists its own auctions for. On COFL accounts this is also pushed to COFL (/cofl set listhours), so its listings use the same duration.'},
     {key:'auction_listing_delay_ms', group:'ah', type:'number', label:'Delay between listings (ms)', min:500,
      help:'Too low and Hypixel kicks the bot for "Sending packets too fast!" during bulk listings.'},
+    {key:'buy_window_close_delay_ms', group:'ah', type:'number', label:'Buy: wait after closing a window (ms)', min:0,
+     help:'When a buy starts while another menu is still open, the bot closes it and waits this long before opening the auction. Lower is faster; too low and Hypixel may ignore the /viewauction. Needs a restart. Default 150.'},
     {key:'max_buy_age_ms', group:'ah', type:'number', label:'Skip buys older than (ms)', min:0,
      help:'A buy that waited this long behind another command is almost certainly sniped already, so it is skipped instead of opening the auction. Grace-period flips count from when they become buyable. 0 = never skip.'},
     {key:'only_claim_own_auctions', group:'ah', type:'bool', label:'Only claim my own auctions',

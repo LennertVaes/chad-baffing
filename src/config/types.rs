@@ -228,6 +228,12 @@ pub struct Config {
     #[serde(default = "default_max_buy_age_ms")]
     pub max_buy_age_ms: u64,
 
+    /// When an AH buy starts while another flow's window is still open, the bot
+    /// closes it and waits this long before /viewauction so Hypixel has handled
+    /// the close. Other commands always wait 150ms. Default: 150ms.
+    #[serde(default = "default_buy_window_close_delay_ms")]
+    pub buy_window_close_delay_ms: u64,
+
     // ═══════════════════════ Bazaar settings ═══════════════════════
     #[serde(default = "default_bazaar_order_check_interval_seconds")]
     pub bazaar_order_check_interval_seconds: u64,
@@ -608,6 +614,10 @@ fn default_max_buy_age_ms() -> u64 {
     5000
 }
 
+fn default_buy_window_close_delay_ms() -> u64 {
+    150
+}
+
 fn default_auction_duration_hours() -> u64 {
     24
 }
@@ -686,6 +696,7 @@ impl Default for Config {
             bed_pre_click_ms: default_bed_pre_click_ms(),
             auction_listing_delay_ms: default_auction_listing_delay_ms(),
             max_buy_age_ms: default_max_buy_age_ms(),
+            buy_window_close_delay_ms: default_buy_window_close_delay_ms(),
             // Bazaar settings
             bazaar_order_check_interval_seconds: default_bazaar_order_check_interval_seconds(),
             bazaar_order_cancel_minutes_per_million:
