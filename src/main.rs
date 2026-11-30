@@ -1042,6 +1042,7 @@ async fn main() -> Result<()> {
                                             Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
                                             _ => continue,
                                         };
+                                        let received_at = Instant::now();
                                         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
                                         if v.get("type").and_then(|t| t.as_str()) != Some("flip") {
                                             continue;
@@ -1062,6 +1063,7 @@ async fn main() -> Result<()> {
                                             purchase_at_ms: frikadellen_baf::types::purchase_at_from_json(f),
                                             uuid,
                                             list_at: f.get("listAt").and_then(|x| x.as_u64()),
+                                            received_at: Some(received_at),
                                         };
                                         if flip.starting_bid == 0 || flip.target == 0 {
                                             continue;
@@ -4094,7 +4096,8 @@ async fn main() -> Result<()> {
                             "[Inventory] Uploading to COFL: payload {} bytes",
                             payload_bytes
                         );
-                        info!("[Inventory] uploadInventory payload: {}", inv_json);
+                        info!("[Inventory] uploadInventory: {} bytes", payload_bytes);
+                        debug!("[Inventory] uploadInventory payload: {}", inv_json);
                         let message = serde_json::json!({
                             "type": "uploadInventory",
                             "data": inv_json
@@ -4260,6 +4263,19 @@ async fn main() -> Result<()> {
                                         );
                                         print_mc_chat(&baf_msg);
                                         let _ = chat_tx_ws.send(baf_msg);
+                                        continue;
+                                    }
+
+                                    // Hypixel already refused this exact item ("You cannot
+                                    // auction this item!"): don't burn ~9 s of queue on it again.
+                                    if item_id
+                                        .as_deref()
+                                        .is_some_and(frikadellen_baf::bot::is_unauctionable)
+                                    {
+                                        info!(
+                                            "[createAuction] Skipping \"{}\" — Hypixel refused to auction it earlier this session",
+                                            item_name
+                                        );
                                         continue;
                                     }
 
@@ -6229,15 +6245,17 @@ async fn main() -> Result<()> {
             // Never start a span that would run past today's allowance: the day
             // ends when the budget runs out, not one whole span later. A disabled
             // budget (0) reports a huge remainder and leaves the span alone.
+            // Never below one minimum session either: a span cut to the last
+            // seconds of the budget is a 6 s login that the 60 s uptime tick
+            // never counts, so the day could never close (see day_is_over).
+            let min_session_secs = min_interval * 60;
             if let Some(day) = &stealth_day_sched {
                 let guard = frikadellen_baf::stealth::lock(day);
-                let budget = guard.budget_secs();
-                let remaining = if budget > 0 {
-                    budget.saturating_sub(guard.spent_secs())
-                } else {
-                    u64::MAX
-                };
-                interval_secs = interval_secs.min(remaining);
+                interval_secs = frikadellen_baf::stealth::plan_online_secs(
+                    interval_secs,
+                    guard.remaining_secs(),
+                    min_session_secs,
+                );
             }
             if stealth {
                 info!(
@@ -6272,7 +6290,7 @@ async fn main() -> Result<()> {
             let mut day_over_spent: Option<u64> = None;
             let break_secs = if let Some(day) = &stealth_day_sched {
                 let guard = frikadellen_baf::stealth::lock(day);
-                if guard.exceeded() {
+                if guard.day_is_over(min_session_secs) {
                     day_over_spent = Some(guard.spent_secs());
                     frikadellen_baf::stealth::long_break_secs(guard.spent_secs())
                 } else {
@@ -6706,6 +6724,7 @@ mod tests {
                 purchase_at_ms: None,
                 uuid: Some("abc".into()),
                 list_at: None,
+                received_at: None,
             },
         }
     }
@@ -6983,6 +7002,7 @@ mod tests {
             purchase_at_ms: None,
             uuid: Some("uuid-1".to_string()),
             list_at: None,
+            received_at: None,
         };
         // Bought 90 minutes ago and still unsold; plus an offered-but-never-bought
         // flip, which must not be written.

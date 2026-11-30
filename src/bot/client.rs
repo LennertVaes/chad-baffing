@@ -157,6 +157,84 @@ const AUCTION_RETRY_AFTER_STUCK_ITEM_MS: u64 = 2000;
 /// slot!" keeps recurring.  After this many retries the bot gives up and goes Idle
 /// instead of looping indefinitely and risking a "Sending packets too fast!" kick.
 const MAX_AUCTION_STUCK_ITEM_RETRIES: u8 = 3;
+/// How long to wait for the bazaar item page after clicking a search result
+/// before clicking it once more (Hypixel sometimes ignores the first click).
+const BAZAAR_ITEM_RECLICK_MS: u64 = 1000;
+
+/// Item UUIDs Hypixel refused with "You cannot auction this item!" (soulbound,
+/// untradeable, ...). COFL keeps re-sending createAuction for them every ~20 s,
+/// and each attempt blocks the command queue for ~9 s, so they are skipped for
+/// the rest of this process. In memory only: a restart retries them once.
+static UNAUCTIONABLE_ITEM_IDS: once_cell::sync::Lazy<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+/// Remember that Hypixel refused to auction this item UUID.
+pub fn mark_unauctionable(item_id: &str) -> bool {
+    UNAUCTIONABLE_ITEM_IDS.lock().insert(item_id.to_string())
+}
+
+/// True when Hypixel already refused to auction this item UUID.
+pub fn is_unauctionable(item_id: &str) -> bool {
+    UNAUCTIONABLE_ITEM_IDS.lock().contains(item_id)
+}
+
+/// How long after a sell offer is set up an identical sell request is treated as
+/// a duplicate. COFL decides what to sell from the inventory snapshot, which is
+/// uploaded about once a minute, so for up to ~80 s after the items went into
+/// escrow it keeps recommending the same sell. Each such attempt opened the
+/// bazaar, clicked "Create Sell Offer" with nothing to sell and blocked the queue
+/// for the 5 s GUI watchdog.
+const DUPLICATE_SELL_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// (amount, set up at) of sell offers placed recently, keyed by `sell_offer_key`.
+static RECENT_SELL_OFFERS: once_cell::sync::Lazy<
+    parking_lot::Mutex<HashMap<String, (u64, std::time::Instant)>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+/// Comparable item name: colour codes and the private-use icon glyph COFL
+/// prefixes to some names (e.g. "\u{e003} Fine Sapphire Gemstone") removed.
+fn sell_offer_key(item_name: &str) -> String {
+    remove_mc_colors(item_name)
+        .chars()
+        .filter(|c| !('\u{e000}'..='\u{f8ff}').contains(c))
+        .collect::<String>()
+        .trim()
+        .to_lowercase()
+}
+
+/// Record a sell offer that Hypixel accepted.
+fn note_sell_offer_placed(item_name: &str, amount: u64) {
+    RECENT_SELL_OFFERS.lock().insert(
+        sell_offer_key(item_name),
+        (amount, std::time::Instant::now()),
+    );
+}
+
+/// True when the same item and amount were put up for sale moments ago, so the
+/// items are in escrow and this request can only fail.
+fn is_duplicate_sell(item_name: &str, amount: u64) -> bool {
+    let mut recent = RECENT_SELL_OFFERS.lock();
+    recent.retain(|_, (_, at)| at.elapsed() < DUPLICATE_SELL_WINDOW);
+    recent
+        .get(&sell_offer_key(item_name))
+        .is_some_and(|(placed_amount, _)| *placed_amount == amount)
+}
+
+/// Items of that kind are back in the inventory, so selling them is valid again:
+/// a cancelled sell offer ("Cancelled! Refunded 28x Fine Sapphire Gemstone from
+/// cancelling Sell Offer!") or a claimed buy order ("[Bazaar] Claimed 4x ...").
+fn forget_refunded_sell_offers(clean_message: &str) {
+    let refunded = clean_message.contains("Refunded") && clean_message.contains("Sell Offer");
+    let claimed = clean_message.contains("[Bazaar] Claimed");
+    if !refunded && !claimed {
+        return;
+    }
+    let message = sell_offer_key(clean_message);
+    RECENT_SELL_OFFERS
+        .lock()
+        .retain(|key, _| !message.contains(key.as_str()));
+}
 /// When `auction_slot_blocked` is set after exhausting stuck-item retries,
 /// this flag prevents further SellToAuction attempts until it is cleared
 /// (e.g. by a successful ClaimSold cycle that frees the slot).
@@ -2026,6 +2104,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             let clean_message =
                 crate::bot::handlers::BotEventHandlers::remove_color_codes(&message);
 
+            forget_refunded_sell_offers(&clean_message);
+
             if clean_message.contains("You purchased") && clean_message.contains("coins!") {
                 // "You purchased <item> for <price> coins!"
                 if let Some((item_name, price)) = parse_purchased_message(&clean_message) {
@@ -2247,6 +2327,32 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         });
                     }
                 }
+            } else if clean_message.starts_with("You cannot auction this item")
+                && *state.bot_state.read() == BotState::Selling
+            {
+                // Hypixel refuses this item outright (soulbound/untradeable). Continuing
+                // the flow only clicks through price/duration/confirm into a 5 s watchdog
+                // timeout, and COFL re-requests it forever. Abort now and remember it.
+                state.auction_sell_aborted.store(true, Ordering::Relaxed);
+                let item = state.auction_item_name.read().clone();
+                match state.auction_item_id.read().as_deref() {
+                    Some(id) => {
+                        mark_unauctionable(id);
+                        warn!(
+                            "[Auction] ABORTING: Hypixel won't auction \"{}\" ({}) — skipping it until restart",
+                            item, id
+                        );
+                    }
+                    None => warn!(
+                        "[Auction] ABORTING: Hypixel won't auction \"{}\" (no item id to remember)",
+                        item
+                    ),
+                }
+                let window_id = *state.last_window_id.read();
+                if window_id > 0 {
+                    send_raw_close(&bot, window_id, &state.handlers);
+                }
+                *state.bot_state.write() = BotState::Idle;
             } else if clean_message.contains("You already have an item in the auction slot") {
                 // Hypixel rejected our item placement — there was already an item in the slot.
                 // Close the window (returning the stuck item to inventory) and retry the flow,
@@ -3316,6 +3422,18 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
 
             send_raw_chat_command(bot, &chat_command);
 
+            // The bot's own reaction time: flip arrived → /viewauction sent.
+            // Everything after this is network + Hypixel, already covered by
+            // the "/viewauction → …" timing lines.
+            if let Some(received_at) = flip.received_at {
+                let reaction = received_at.elapsed();
+                crate::state::reaction_timing::record(reaction);
+                info!(
+                    "[Timing] flip received → /viewauction sent: {:.2}ms",
+                    reaction.as_secs_f64() * 1000.0
+                );
+            }
+
             // Store raw COFL purchaseAt timestamp.  It is only converted to a
             // local Instant later — and only when the auction turns out to be a
             // bed (grace-period) and bedtiming mode is enabled.
@@ -3514,6 +3632,17 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // The server may reject the order, but it's better to try
             // (the limit flag may be stale) than to silently drop a sell
             // recommendation that would have freed inventory space.
+            if is_duplicate_sell(item_name, *amount) {
+                // Never goes busy, so the queue completes it after its 250 ms
+                // idle check instead of the old ~5.5 s watchdog round trip.
+                info!(
+                    "[Bazaar] Skipping duplicate SELL {}x \"{}\" — the same offer was set up <{}s ago (items are in escrow)",
+                    amount,
+                    item_name,
+                    DUPLICATE_SELL_WINDOW.as_secs()
+                );
+                return;
+            }
             if state.bazaar_at_limit.load(Ordering::Relaxed) {
                 info!("[Bazaar] Attempting SELL order for \"{}\" despite at_limit flag (sell orders are critical)", item_name);
             }
@@ -4431,6 +4560,30 @@ async fn handle_window_interaction(
                         info!("[Bazaar] Found item at slot {}", i);
                         // Click the instant the item is detected — no fixed delay.
                         click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
+
+                        // Hypixel ignores ~9% of these clicks (29 of 322 in live logs,
+                        // timing identical to the ones that work) and the item page never
+                        // opens, which used to cost the full 5 s GUI watchdog. Re-click
+                        // once after 1 s, like a player would, if nothing has happened.
+                        let retry_at = tokio::time::Instant::now()
+                            + tokio::time::Duration::from_millis(BAZAAR_ITEM_RECLICK_MS);
+                        while tokio::time::Instant::now() < retry_at {
+                            if *state.last_window_id.read() != window_id {
+                                return; // item page (or something else) opened
+                            }
+                            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+                        }
+                        if *state.last_window_id.read() == window_id
+                            && *state.bazaar_step.read() == BazaarStep::SearchResults
+                            && *state.bot_state.read() == BotState::Bazaar
+                        {
+                            warn!(
+                                "[Bazaar] Item page did not open {}ms after clicking slot {} — clicking once more",
+                                BAZAAR_ITEM_RECLICK_MS, i
+                            );
+                            click_window_slot(bot, &state.last_window_id, window_id, i as i16)
+                                .await;
+                        }
                     }
                     None => {
                         warn!(
@@ -4509,6 +4662,9 @@ async fn handle_window_interaction(
                     let price_per_unit = *state.bazaar_price_per_unit.read();
                     let total_value = amount as f64 * price_per_unit;
                     log_bazaar_order_placed(is_buy_order, &item, total_value);
+                    if !is_buy_order {
+                        note_sell_offer_placed(&item, amount);
+                    }
                     let _ = state.event_tx.send(BotEvent::BazaarOrderPlaced {
                         item_name: item,
                         amount,
@@ -4733,11 +4889,40 @@ async fn handle_window_interaction(
         }
         BotState::ClaimingPurchased => {
             if window_title.contains("Auction House") {
-                // Hardcoded slot 13 for "Your Bids" navigation — matches TypeScript clickWindow(bot, 13)
+                // Wait for ContainerSetContent to arrive and populate slots
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-                info!("[ClaimPurchased] Auction House opened - clicking slot 13 (Your Bids)");
-                click_window_slot(bot, &state.last_window_id, window_id, 13).await;
-            } else if window_title.contains("Your Bids") {
+                let menu = bot.menu().expect("client inventory unavailable");
+                let slots = menu.slots();
+                // Find the bids button by name like ClaimSold does for Manage
+                // Auctions. The hardcoded slot 13 (from the TypeScript layout)
+                // timed out on every claim in a "Co-op Auction House" (9 of 9 on
+                // 2026-11-26): that layout does not put the button there.
+                if let Some(i) = find_slot_by_name(&slots, "View Bids")
+                    .or_else(|| find_slot_by_name(&slots, "Your Bids"))
+                    .or_else(|| find_slot_by_name(&slots, "Bids"))
+                {
+                    info!("[ClaimPurchased] Clicking bids button at slot {}", i);
+                    click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
+                } else {
+                    // Log what the window does hold, so the next log tells us the
+                    // real button name instead of another silent timeout.
+                    let names: Vec<String> = slots
+                        .iter()
+                        .take(36)
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            get_item_display_name_from_slot(s)
+                                .map(|n| format!("{}={}", i, remove_mc_colors(&n)))
+                        })
+                        .collect();
+                    warn!(
+                        "[ClaimPurchased] No bids button found by name in \"{}\"; clicking slot 13. Slots: {}",
+                        window_title,
+                        names.join(", ")
+                    );
+                    click_window_slot(bot, &state.last_window_id, window_id, 13).await;
+                }
+            } else if window_title.contains("Bids") {
                 info!("[ClaimPurchased] Your Bids opened - looking for Claim All or Sold item");
                 // Wait for ContainerSetContent to arrive and populate slots
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
@@ -7415,6 +7600,11 @@ fn extract_grace_seconds_from_lore(lore: &[String]) -> Option<i64> {
         if let Some(secs) = parse_bed_remaining_secs_from_text(tail) {
             return Some(secs as i64);
         }
+        // Last second of the grace period: Hypixel shows "Can buy in: Soon!"
+        // with no number (seen live 2026-11-26), which logged UNPARSABLE time.
+        if tail.contains("soon") {
+            return Some(1);
+        }
     }
     None
 }
@@ -9071,6 +9261,75 @@ fn extract_viewauction_uuid(msg: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod unauctionable_tests {
+    use super::{is_unauctionable, mark_unauctionable};
+
+    #[test]
+    fn refused_item_ids_are_remembered_per_id() {
+        let id = "test-unauctionable-0f1e2d3c";
+        assert!(!is_unauctionable(id));
+        assert!(mark_unauctionable(id), "first mark inserts");
+        assert!(!mark_unauctionable(id), "second mark is a no-op");
+        assert!(is_unauctionable(id));
+        assert!(!is_unauctionable("test-some-other-item"));
+    }
+}
+
+#[cfg(test)]
+mod duplicate_sell_tests {
+    use super::{
+        forget_refunded_sell_offers, is_duplicate_sell, note_sell_offer_placed, sell_offer_key,
+    };
+
+    #[test]
+    fn key_ignores_colours_icon_glyph_and_case() {
+        assert_eq!(
+            sell_offer_key("\u{e003} §aFine Sapphire Gemstone"),
+            "fine sapphire gemstone"
+        );
+        assert_eq!(
+            sell_offer_key("Enchanted Baked Potato"),
+            "enchanted baked potato"
+        );
+    }
+
+    #[test]
+    fn same_item_and_amount_right_after_setup_is_a_duplicate() {
+        note_sell_offer_placed("\u{e003} Test Dup Gemstone", 28);
+        assert!(is_duplicate_sell("\u{e003} Test Dup Gemstone", 28));
+        assert!(
+            is_duplicate_sell("Test Dup Gemstone", 28),
+            "glyph-free name matches"
+        );
+        assert!(
+            !is_duplicate_sell("Test Dup Gemstone", 29),
+            "different amount is a new sell"
+        );
+        assert!(!is_duplicate_sell("Test Other Gemstone", 28));
+    }
+
+    #[test]
+    fn refund_or_claim_makes_the_item_sellable_again() {
+        note_sell_offer_placed("Test Refund Fragment", 33);
+        forget_refunded_sell_offers("[Bazaar] Putting goods in escrow...");
+        assert!(
+            is_duplicate_sell("Test Refund Fragment", 33),
+            "unrelated chat keeps it"
+        );
+        forget_refunded_sell_offers(
+            "[Bazaar] Cancelled! Refunded 33x Test Refund Fragment from cancelling Sell Offer!",
+        );
+        assert!(!is_duplicate_sell("Test Refund Fragment", 33));
+
+        note_sell_offer_placed("Test Claim Book", 4);
+        forget_refunded_sell_offers(
+            "[Bazaar] Claimed 4x Test Claim Book worth 1,000 coins bought for 250 each!",
+        );
+        assert!(!is_duplicate_sell("Test Claim Book", 4));
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     #[test]
@@ -9472,6 +9731,11 @@ mod tests {
         assert_eq!(
             extract_grace_seconds_from_lore(&live_grace_lore("Can buy in: 05s")),
             Some(5)
+        );
+        // Final second: no number, just "Soon!" (live lore 2026-11-26).
+        assert_eq!(
+            extract_grace_seconds_from_lore(&live_grace_lore("Can buy in: Soon!")),
+            Some(1)
         );
         // The price line must not be read as the countdown.
         assert_eq!(extract_price_from_lore(&lore), Some(15_625_000));
